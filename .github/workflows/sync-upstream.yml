@@ -1,0 +1,130 @@
+name: Sync Upstream
+
+# 每天 09:00（北京时间）检查一次上游 kingcharleslzy-ai/dsh-purge：
+#   - 上游有新提交            -> 强制镜像到本仓库 master
+#   - 上游无新提交            -> 什么都不做
+#   - 上游删库/改名/转私有    -> 什么都不做，保持最后一版
+#   - 上游把代码清空/大批删除 -> 拦下来，保持最后一版，除非手动勾选 force
+
+on:
+  schedule:
+    # UTC 01:00 = 北京时间 09:00
+    - cron: "0 1 * * *"
+  workflow_dispatch:
+    inputs:
+      force:
+        description: "强制覆盖（忽略上游清空保护）"
+        type: boolean
+        default: false
+
+permissions:
+  contents: write
+
+concurrency:
+  group: sync-upstream
+  cancel-in-progress: false
+
+jobs:
+  sync:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check token
+        env:
+          GH_TOKEN: ${{ secrets.SYNC_TOKEN }}
+        run: |
+          code=$(curl -s -o /dev/null -w '%{http_code}' -H "Authorization: Bearer ${GH_TOKEN}" https://api.github.com/user)
+          echo "token check: HTTP $code"
+          if [ "$code" != "200" ]; then
+            echo "::error title=SYNC_TOKEN 无效::HTTP $code —— 请到仓库 Settings -> Secrets and variables -> Actions 更新 SYNC_TOKEN"
+            exit 1
+          fi
+
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          ref: master
+          token: ${{ secrets.SYNC_TOKEN }}
+
+      - name: Mirror upstream
+        env:
+          GH_TOKEN: ${{ secrets.SYNC_TOKEN }}
+          UPSTREAM: kingcharleslzy-ai/dsh-purge
+          BRANCH: master
+          BOT_FILE: .github/workflows/sync-upstream.yml
+          FORCE: ${{ inputs.force }}
+        run: |
+          set -euo pipefail
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+
+          # ---- 1. 上游仓库是否还存在？删库/改名/转私有 -> 保持现状 ----
+          api="https://api.github.com/repos/${UPSTREAM}"
+          code=$(curl -s -o /tmp/up.json -w '%{http_code}' \
+                 -H "Authorization: Bearer ${GH_TOKEN}" \
+                 -H "Accept: application/vnd.github+json" "$api")
+          echo "upstream repo api: HTTP $code"
+          if [ "$code" != "200" ]; then
+            echo "::warning title=上游不可用::HTTP $code，上游仓库已删除/改名/转私有，保持当前版本不更新"
+            exit 0
+          fi
+          UP_BRANCH=$(python3 -c "import json;print(json.load(open('/tmp/up.json')).get('default_branch','master'))")
+          echo "upstream default branch: $UP_BRANCH"
+
+          # ---- 2. 拉取上游全部分支与 tag；失败同样保持现状 ----
+          git remote remove upstream 2>/dev/null || true
+          git remote add upstream "https://github.com/${UPSTREAM}.git"
+          if ! git fetch --prune --force upstream "+refs/heads/*:refs/remotes/upstream/*" "+refs/tags/*:refs/tags/*"; then
+            echo "::warning title=上游不可用::git fetch 失败，保持当前版本不更新"
+            exit 0
+          fi
+
+          UP_SHA=$(git rev-parse "refs/remotes/upstream/${UP_BRANCH}")
+          echo "upstream sha: $UP_SHA"
+          echo "local    sha: $(git rev-parse HEAD)"
+
+          # ---- 3. 清空保护：上游把代码删光/大批删除时，保留最后一版 ----
+          UP_TOTAL=$(git ls-tree -r --name-only "$UP_SHA" | wc -l | tr -d ' \n')
+          UP_CODE=$(git ls-tree -r --name-only "$UP_SHA" \
+                    | { grep -v -E '^(\.github/|\.gitignore$|\.gitattributes$|README|LICENSE|NOTICE)' || true; } \
+                    | wc -l | tr -d ' \n')
+          BASE_TOTAL=$(git ls-tree -r --name-only HEAD \
+                    | { grep -v -F "$BOT_FILE" || true; } | wc -l | tr -d ' \n')
+          DEL_COUNT=$(git diff --name-only --diff-filter=D HEAD "$UP_SHA" -- . ":(exclude)$BOT_FILE" | wc -l | tr -d ' \n')
+          echo "files: upstream_total=$UP_TOTAL upstream_code=$UP_CODE local_total=$BASE_TOTAL will_delete=$DEL_COUNT force=$FORCE"
+
+          if [ "$FORCE" != "true" ]; then
+            if [ "$UP_CODE" -eq 0 ]; then
+              echo "::warning title=上游代码已被清空::上游 $UP_SHA 里没有任何代码文件，保留当前版本 $BRANCH 不更新。真要覆盖请手动 Run workflow 并勾选 force"
+              exit 0
+            fi
+            if [ "$BASE_TOTAL" -ge 20 ] && [ "$DEL_COUNT" -ge $(( BASE_TOTAL * 80 / 100 )) ]; then
+              echo "::warning title=上游疑似被清空::本次会删除 $DEL_COUNT/$BASE_TOTAL 个文件（>=80%），保留当前版本不更新。真要覆盖请手动 Run workflow 并勾选 force"
+              exit 0
+            fi
+          fi
+
+          # ---- 4. 已同步？（忽略本定时任务文件，它不属于上游内容）----
+          if git diff --quiet "$UP_SHA" HEAD -- . ":(exclude)${BOT_FILE}"; then
+            echo "::notice title=已是最新::与上游 ${UP_BRANCH}@${UP_SHA:0:7} 内容一致，无需同步"
+            exit 0
+          fi
+
+          # ---- 5. 严格镜像：保留定时任务文件 -> 硬重置到上游 -> 写回 -> 强推 ----
+          if [ -f "$BOT_FILE" ]; then cp "$BOT_FILE" /tmp/sync-upstream.yml; fi
+          git reset --hard "$UP_SHA"
+          if [ -f /tmp/sync-upstream.yml ]; then
+            mkdir -p "$(dirname "$BOT_FILE")"
+            cp /tmp/sync-upstream.yml "$BOT_FILE"
+          fi
+          git add -A
+          git commit -m "chore(sync): mirror ${UPSTREAM}@${UP_SHA:0:7} [skip ci]" || echo "nothing to commit"
+          git push --force origin "HEAD:${BRANCH}"
+          git push --force --tags origin || echo "tags push skipped (non-fatal)"
+
+      - name: Summary
+        if: always()
+        run: |
+          echo "### Sync Upstream 运行结果" >> $GITHUB_STEP_SUMMARY
+          echo "- 本仓库 HEAD: $(git rev-parse --short HEAD 2>/dev/null || echo n/a)" >> $GITHUB_STEP_SUMMARY
+          echo "- 时间: $(date -u '+%Y-%m-%d %H:%M:%SZ')" >> $GITHUB_STEP_SUMMARY
